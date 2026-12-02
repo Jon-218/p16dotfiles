@@ -84,6 +84,9 @@ plugins=(git z zsh-fzf-history-search zsh-autosuggestions zsh-syntax-highlightin
 
 source $ZSH/oh-my-zsh.sh
 
+# con (siutils controllerpeek) completion, sourced from the repo so `git pull` updates it
+source /home/mujin/mujin/siutils/zsh_autocomplete/zsh_autocomplete.plugin.zsh
+
 # User configuration
 
 # export MANPATH="/usr/local/man:$MANPATH"
@@ -225,9 +228,47 @@ mopt_set () {
         version=''
     fi
 
-    for d in bin devbin lib include share debug; do
+    for d in bin devbin lib include share debug development; do
         sudo ln -sfT /home/mujin/workspaces/$1/jhbuildappcontroller/docker/install/${buildmode}.mcx${version}/${d} /opt/${d}
     done
+}
+
+mws() {
+    # 开一个 /opt 私有化的隔离 shell(bwrap mount namespace, 免 sudo),
+    # 多个终端可同时运行不同 workspace,互不影响,也不改真实 /opt。
+    # 参数与 mopt_set 一致: mws <workspace> [buildmode=test] [version] [keepws]
+    #   keepws: 在沙箱内导出 MWS_WS, 沙箱里再开的嵌套 shell 会自动 mset(mujin 环境不丢)
+    local keep='' a
+    local -a rest
+    for a in "$@"; do
+        [[ $a == keepws ]] && keep=1 || rest+=($a)
+    done
+    set -- "${rest[@]}"
+    if [[ -z $1 ]]; then
+        print -u2 "usage: mws <workspace-id> [buildmode=test] [version] [keepws]"
+        return 1
+    fi
+    local ws=$1
+    local buildmode=${2:-test}
+    local version=${3:+-$3}
+    local target=${WORKSPACES_ROOT}/${ws}/jhbuildappcontroller/docker/install/${buildmode}.mcx${version}
+    if [[ ! -d $target ]]; then
+        print -u2 "mws: not found: $target"
+        return 1
+    fi
+    local -a args
+    args=(--dev-bind / / --tmpfs /opt --die-with-parent)
+    # 保留 /opt 下的真实目录(google, sublime_text 等); (N/) 只匹配目录、不含软链接
+    local d
+    for d in /opt/*(N/); do
+        args+=(--bind $d $d)
+    done
+    for d in bin debug devbin development include lib share; do
+        args+=(--symlink $target/$d /opt/$d)
+    done
+    # MWS_AUTOSET 由 .zshrc 末尾的钩子消费, 在新 shell 里自动 mset
+    # keepws 时额外导出 MWS_WS(bwrap 默认透传环境), 沙箱内所有嵌套 shell 都能看到
+    MWS_AUTOSET=$ws MWS_OPT_TARGET=$target MWS_WS=${keep:+$ws} QT_QPA_PLATFORM=xcb bwrap "${args[@]}" zsh -i
 }
 
 dedate() {
@@ -248,6 +289,12 @@ dedate() {
     fi
 }
 
+dps() {
+  docker ps -a --format json | \
+  jq -rs '[["NAME","STATE","IMAGE"]] + map([.Names, .State, (.Image|split("/")|last)]) | .[] | @tsv' | \
+    column -t -s$'\t'
+}
+
 # To customize prompt, run `p10k configure` or edit ~/.p10k.zsh.
 [[ ! -f ~/.p10k.zsh ]] || source ~/.p10k.zsh
 
@@ -255,6 +302,7 @@ dedate() {
 compdef _mcd mcd
 compdef _mcd mset
 compdef _mopt mopt_set
+compdef _mopt mws
 
 if [[ $MUJIN_WORKSPACE_ID ]]; then
     # export PS1="$PS1(ws:$MUJIN_WORKSPACE_ID) "
@@ -266,12 +314,23 @@ fi
 # ################################### END WORKSPACES ###################################
 
 alias dotfiles='git --git-dir=$HOME/.dotfiles/ --work-tree=$HOME'
+alias lg='lazygit'
 
+alias q='exit'
 alias kb="kill %%"
 alias bat="batcat"
 alias pipins="python3 -m pip install --break-system-packages"
 alias pipuins="python3 -m pip uninstall --break-system-packages"
-alias oprv="OPENRAVE_DATA=$(pwd) openrave.py --openravescheme=mujin -i"
+alias oprv='QT_QPA_PLATFORM=xcb OPENRAVE_DATA="$PWD" openrave.py --openravescheme=mujin -i'
+
+export EDITOR=nvim
+function y() {
+        local tmp="$(mktemp -t "yazi-cwd.XXXXXX")" cwd
+        command yazi "$@" --cwd-file="$tmp"
+        IFS= read -r -d '' cwd < "$tmp"
+        [ "$cwd" != "$PWD" ] && [ -d "$cwd" ] && builtin cd -- "$cwd"
+        command rm -f -- "$tmp"
+}
 
 # mussh
 export PATH="${HOME}/mujin/ssh/bin:${PATH}"
@@ -284,3 +343,43 @@ export PATH=$PATH:$HOME/.local/bin:$HOME/.local/share/JetBrains/Toolbox/scripts:
 
 source ~/miniconda3/bin/activate
 
+# mws 隔离 shell: 启动时自动 mset(放在 conda activate 之后, mset 里的 conda deactivate 才有效)
+if [[ -n $MWS_AUTOSET ]]; then
+    echo "mws: /opt -> $MWS_OPT_TARGET"
+    mset $MWS_AUTOSET
+    unset MWS_AUTOSET
+elif [[ -n $MWS_WS ]]; then
+    # keepws: 沙箱内嵌套的新 shell 自动 mset, 防止上面的 conda activate 等覆盖 mujin 环境
+    # 先检测 /opt 是否还是本沙箱的视图: gnome-terminal --tab 等由 daemon 生成的 shell
+    # 会逃出 bwrap mount namespace, 看到的是真实 /opt(可能指向别的 workspace)。
+    # 这种情况下 mset 没用(变量里的 /opt/... 路径指向错误内容), 重新 exec 进 bwrap。
+    if [[ -n $MWS_OPT_TARGET && $(readlink -f /opt/lib 2>/dev/null) != $(readlink -f $MWS_OPT_TARGET/lib) ]]; then
+        if [[ -z $MWS_REENTERED && -d $MWS_OPT_TARGET ]] && (( $+commands[bwrap] )); then
+            print -P "%F{yellow}mws: /opt 不是 $MWS_WS 沙箱视图(shell 逃出了 mount namespace), 重新进入 bwrap...%f"
+            export MWS_REENTERED=1
+            typeset -a _mws_args
+            _mws_args=(--dev-bind / / --tmpfs /opt --die-with-parent)
+            for _mws_d in /opt/*(N/); do _mws_args+=(--bind $_mws_d $_mws_d); done
+            for _mws_d in bin debug devbin development include lib share; do _mws_args+=(--symlink $MWS_OPT_TARGET/$_mws_d /opt/$_mws_d); done
+            exec bwrap "${_mws_args[@]}" zsh -i
+        else
+            print -P "%F{red}mws: 警告: /opt 与 $MWS_OPT_TARGET 不一致且无法重入沙箱, mujin 环境不可靠!%f"
+        fi
+    else
+        unset MWS_REENTERED
+    fi
+    echo "mws: auto mset $MWS_WS (keepws)"
+    mset $MWS_WS
+fi
+# test
+lcode() { echo "vscode://vscode-remote/ssh-remote+p16-code${${1:-$PWD}:A}"; }
+
+# >>> OxideTerm remote shell integration >>>
+# oxideterm-shell-integration-version: 3
+[ -r "$HOME/.oxideterm/shell-integration/zsh.zsh" ] && source "$HOME/.oxideterm/shell-integration/zsh.zsh"
+# <<< OxideTerm remote shell integration <<<
+
+# Keep .pyc out of source trees / site-packages; write them all under one cache dir instead
+export PYTHONPYCACHEPREFIX="$HOME/.cache/pycache"
+# Force PyOpenGL to use GLX (Wayland session would otherwise auto-select EGL, breaking mujin_detectors_visualizeh5.py)
+export PYOPENGL_PLATFORM=glx

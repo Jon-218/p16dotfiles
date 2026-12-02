@@ -370,3 +370,4 @@ export PATH="${HOME}/mujin/ssh/bin:${PATH}"
 [ ! -e /.dockerenv ] && mussh start
 
 . "/home/mujin/.deno/env"
+. "$HOME/.cargo/env"
